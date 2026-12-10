@@ -86,6 +86,58 @@ const fetchImageFromUrl = async (url) => {
     return { inlineData: { data: Buffer.from(response.data).toString('base64'), mimeType: response.headers['content-type'] || 'image/jpeg' } };
 };
 
+const JEWELLERY_TYPES = ['earring', 'necklace', 'pendant', 'ring', 'bracelet', 'bangle'];
+
+// Multipart parser for /generateImageByUpload: one optional image per jewellery type.
+const jewelleryUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        if (file.mimetype.startsWith('image/')) return cb(null, true);
+        const err = new Error(`${file.fieldname} must be an image, got ${file.mimetype}.`);
+        err.status = 400;
+        cb(err);
+    },
+}).fields(JEWELLERY_TYPES.map(name => ({ name, maxCount: 1 })));
+
+// Runs multer and turns its errors (bad type, too large, unknown field) into 400s.
+const parseJewelleryUpload = (req, res, next) => jewelleryUpload(req, res, (err) => {
+    if (!err) return next();
+    const status = err.status || (err instanceof multer.MulterError ? 400 : 500);
+    const message = err.code === 'LIMIT_UNEXPECTED_FILE'
+        ? `Unexpected file field "${err.field}". Allowed: ${JEWELLERY_TYPES.join(', ')}.`
+        : err.message;
+    res.status(status).json({ error: message });
+});
+
+// Shared try-on flow. `jewellery` maps a jewellery type to a Gemini inlineData
+// part, or to a function returning one: the function form lets the URL route
+// skip downloads when the result is already cached.
+const generateTryOn = async (res, { userId, productId, outfitType, outfitColor, jewellery }) => {
+    const filePath = path.join(IMAGE_DIR, `${productId}_${userId}.png`);
+
+    if (fs.existsSync(filePath)) {
+        res.set('Content-Type', 'image/png');
+        return res.send(fs.readFileSync(filePath));
+    }
+
+    const userFace = getStoredUserFace(userId);
+    console.log("User face retrieved:", !!userFace);
+    if (!userFace) return res.status(404).json({ error: "User profile picture not found." });
+
+    const promptText = buildPromptText(outfitType, outfitColor, jewellery);
+    const jewelleryImages = await Promise.all(
+        Object.values(jewellery).map(part => (typeof part === 'function' ? part() : part))
+    );
+
+    const imagePart = await callGeminiImageGenerator([{ text: promptText }, userFace, ...jewelleryImages]);
+    const imgBuffer = Buffer.from(imagePart.inlineData.data, 'base64');
+
+    fs.writeFileSync(filePath, imgBuffer);
+    res.set('Content-Type', imagePart.inlineData.mimeType);
+    res.send(imgBuffer);
+};
+
 // --- Endpoints ---
 
 router.post('/uploadDp', upload.single('userFace'), (req, res) => {
@@ -103,28 +155,31 @@ router.post('/generateImageByUrl', upload.none(), async (req, res) => {
         const urls = JSON.parse(jewelleryUrls || "{}");
         if (!userId || !productId) return res.status(400).json({ error: "userId and productId are required." });
 
-        const fileName = `${productId}_${userId}`;
-        const filePath = path.join(IMAGE_DIR, `${fileName}.png`);
+        const jewellery = {};
+        Object.keys(urls).forEach(key => { jewellery[key] = () => fetchImageFromUrl(urls[key]); });
 
-        if (fs.existsSync(filePath)) {
-            res.set('Content-Type', 'image/png');
-            return res.send(fs.readFileSync(filePath));
+        await generateTryOn(res, { userId, productId, outfitType, outfitColor, jewellery });
+    } catch (error) { res.status(500).json({ error: error.message, ...(error.upstream && { upstream: error.upstream }) }); }
+});
+
+// Same as /generateImageByUrl, but the caller uploads the jewellery images
+// directly (multipart file fields named earring, necklace, pendant, ring,
+// bracelet, bangle) so the server never has to download them.
+router.post('/generateImageByUpload', parseJewelleryUpload, async (req, res) => {
+    try {
+        const { userId, productId, outfitType = 'any outfit that goes with the jewellery', outfitColor = 'any color' } = req.body;
+        if (!userId || !productId) return res.status(400).json({ error: "userId and productId are required." });
+
+        const jewellery = {};
+        Object.entries(req.files || {}).forEach(([type, [file]]) => {
+            jewellery[type] = { inlineData: { data: file.buffer.toString('base64'), mimeType: file.mimetype } };
+        });
+        if (!Object.keys(jewellery).length) {
+            return res.status(400).json({ error: `At least one jewellery image is required (fields: ${JEWELLERY_TYPES.join(', ')}).` });
         }
 
-        const userFace = getStoredUserFace(userId);
-        console.log("User face retrieved:", !!userFace);
-        if (!userFace) return res.status(404).json({ error: "User profile picture not found." });
-
-        const promptText = buildPromptText(outfitType, outfitColor, urls);
-        const remoteImages = await Promise.all(Object.keys(urls).map(key => fetchImageFromUrl(urls[key])));
-
-        const imagePart = await callGeminiImageGenerator([{ text: promptText }, userFace, ...remoteImages]);
-        const imgBuffer = Buffer.from(imagePart.inlineData.data, 'base64');
-
-        fs.writeFileSync(filePath, imgBuffer);
-        res.set('Content-Type', imagePart.inlineData.mimeType);
-        res.send(imgBuffer);
-    } catch (error) { res.status(500).json({ error: error.message, ...(error.upstream && { upstream: error.upstream }) }); }
+        await generateTryOn(res, { userId, productId, outfitType, outfitColor, jewellery });
+    } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
 router.get('/getImage/:id', (req, res) => {
